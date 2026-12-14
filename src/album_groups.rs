@@ -3,9 +3,9 @@
 
 use crate::client::{Album, DiscographySong};
 use crate::database::extension::get_album_tracks;
-use crate::helpers::{LogErr, Selectable};
-use crate::keyboard::{Action, ActiveSection};
-use crate::sort;
+use crate::helpers::LogErr;
+use crate::keyboard::{Action, ActiveSection, Selectable};
+use crate::text;
 use crate::tui::App;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -193,7 +193,7 @@ pub fn group_rows(
     groups.sort_by(|(a, a_count), (b, b_count)| {
         let by_label = match (a, b) {
             (AlbumFacet::Year(a), AlbumFacet::Year(b)) => a.cmp(b),
-            _ => sort::compare(&a.label().to_lowercase(), &b.label().to_lowercase()),
+            _ => text::compare(&a.label(), &b.label()),
         };
         match sort {
             GroupSort::Ascending => by_label,
@@ -220,7 +220,7 @@ impl App {
         self.state.albums_search_term.clear();
         self.state.active_section = ActiveSection::List;
         self.reorder_lists();
-        self.album_select_by_index(0);
+        self.select_by_index(Selectable::Album, 0);
         self.rearm_auto_browse();
 
         if !self.preferences.album_views_discovered {
@@ -247,7 +247,7 @@ impl App {
         self.state.album_view = AlbumView::Albums;
         self.state.albums_search_term.clear();
         self.reorder_lists();
-        self.album_select_by_index(0);
+        self.select_by_index(Selectable::Album, 0);
         self.rearm_auto_browse();
         true
     }
@@ -294,15 +294,11 @@ impl App {
 
     /// Album after album, by artist then release. Uncached albums are fetched in batches.
     pub async fn album_group_tracks(&self, facet: &AlbumFacet) -> Vec<DiscographySong> {
-        let artist = |album: &Album| {
-            album.album_artists.first().map(|a| a.name.to_lowercase()).unwrap_or_default()
-        };
         let mut albums: Vec<&Album> =
             self.original_albums.iter().filter(|a| facet.matches(a)).collect();
-        albums.sort_by(|a, b| {
-            sort::compare(&artist(a), &artist(b))
-                .then_with(|| a.premiere_date.cmp(&b.premiere_date))
-                .then_with(|| sort::compare(&a.name.to_lowercase(), &b.name.to_lowercase()))
+        albums.sort_by_cached_key(|&album| {
+            let artist = album.album_artists.first().map(|a| text::sort_key(&a.name));
+            (artist.unwrap_or_default(), &album.premiere_date, text::sort_key(&album.name))
         });
 
         let mut by_album: HashMap<String, Vec<DiscographySong>> = HashMap::new();
@@ -364,6 +360,37 @@ impl App {
             AlbumView::Albums => "albums",
             AlbumView::Genres => "genres",
             AlbumView::Years => "years",
+        }
+    }
+
+    /// The group view's noun as a column heading.
+    pub fn album_pane_noun_singular(&self) -> &'static str {
+        match self.state.album_view {
+            AlbumView::Albums => "Album",
+            AlbumView::Genres => "Genre",
+            AlbumView::Years => "Year",
+        }
+    }
+
+    /// Trailing figure for an album-pane row: release year, or album count for a group row.
+    pub fn album_trailing_width(&self, album: &Album) -> usize {
+        if is_group_row(&album.id) {
+            let n = self.album_group_counts.get(&album.id).copied().unwrap_or(0);
+            return crate::helpers::figure_width(n as u64);
+        }
+        crate::helpers::figure_width(album.production_year)
+    }
+
+    pub fn album_trailing_figure(&self, album: &Album) -> String {
+        if is_group_row(&album.id) {
+            return match self.album_group_counts.get(&album.id).copied().unwrap_or(0) {
+                0 => String::new(),
+                n => n.to_string(),
+            };
+        }
+        match album.production_year {
+            0 => String::new(),
+            year => year.to_string(),
         }
     }
 }

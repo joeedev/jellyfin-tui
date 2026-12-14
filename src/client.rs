@@ -8,7 +8,7 @@ HTTP client for Jellyfin API
 
 use crate::config::AuthEntry;
 use crate::database::extension::DownloadStatus;
-use crate::helpers::Searchable;
+use crate::text::Searchable;
 use crate::themes::dialoguer::DialogTheme;
 use chrono::Datelike;
 
@@ -16,14 +16,17 @@ use dialoguer::Confirm;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::header::{HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, Row};
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Sender;
+use tokio::sync::Notify;
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{client::IntoClientRequest, Message},
+    tungstenite::{
+        client::IntoClientRequest, protocol::frame::coding::CloseCode, protocol::CloseFrame,
+        Message,
+    },
 };
 
 const DEFAULT_KEEPALIVE_SECS: u64 = 60;
@@ -60,17 +63,25 @@ pub struct Client {
     pub authorization_header: (String, String),
     pub device_id: String,
     ws_tx: Sender<RemoteCommand>,
+    ws_close: Notify,
+    ws_closed: Notify,
 }
 
 #[derive(Debug, Clone)]
 pub enum AuthMethod {
     UserPass { username: String, password: String },
+    Keyring { username: String },
     QuickConnect,
+}
+
+#[derive(Debug)]
+pub enum AuthError {
+    InvalidCredentials,
+    Other,
 }
 
 #[derive(Debug, Clone)]
 pub struct SelectedServer {
-    // pub name: String,
     pub url: String,
     pub auth: AuthMethod,
 }
@@ -103,22 +114,22 @@ impl Client {
     /// If the configuration file does not exist, it will be created with stdin input
     ///
     pub async fn new(
-        server_url: &String,
+        server_url: &str,
         username: &String,
         password: &String,
         ws_tx: Sender<RemoteCommand>,
-    ) -> Option<Arc<Self>> {
+    ) -> Result<Arc<Self>, AuthError> {
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
             .expect("! Failed to build HTTP client");
         let device_id = random_string();
 
-        let url: String = String::new() + &server_url + "/Users/authenticatebyname";
+        let url: String = String::new() + server_url + "/Users/authenticatebyname";
         let response = http_client
             .post(&url)
             .header("Content-Type", "application/json")
-            .header("Authorization", format!("MediaBrowser Client=\"jellyfin-tui\", Device=\"jellyfin-tui\", DeviceId=\"{}\", Version=\"{}\"", &device_id, env!("CARGO_PKG_VERSION")))
+            .header("Authorization", format!("MediaBrowser Client=\"jellyfin-tui\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\"", device_name(), device_id, env!("CARGO_PKG_VERSION")))
             .json(&serde_json::json!({
                 "Username": &username,
                 "Pw": &password,
@@ -127,6 +138,10 @@ impl Client {
             .await;
 
         match response {
+            Ok(json) if json.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                println!(" ! Invalid username or password.");
+                Err(AuthError::InvalidCredentials)
+            }
             Ok(json) => {
                 let value = match json.json::<serde_json::Value>().await {
                     Ok(v) => v,
@@ -147,8 +162,8 @@ impl Client {
                     println!(" ! Could not get server id");
                     std::process::exit(1);
                 });
-                Some(Arc::new(Self {
-                    base_url: server_url.clone(),
+                Ok(Arc::new(Self {
+                    base_url: server_url.to_owned(),
                     server_id: server_id.to_string(),
                     http_client,
                     access_token: access_token.to_string(),
@@ -160,11 +175,13 @@ impl Client {
                     ),
                     device_id,
                     ws_tx,
+                    ws_close: Notify::new(),
+                    ws_closed: Notify::new(),
                 }))
             }
             Err(e) => {
                 println!(" ! Error authenticating: {:#?}", e);
-                None
+                Err(AuthError::Other)
             }
         }
     }
@@ -191,6 +208,8 @@ impl Client {
             authorization_header,
             device_id: entry.device_id.clone(),
             ws_tx,
+            ws_close: Notify::new(),
+            ws_closed: Notify::new(),
         })
     }
 
@@ -202,7 +221,8 @@ impl Client {
         let device_id = random_string();
 
         let auth_header = format!(
-            "MediaBrowser Client=\"jellyfin-tui\", Device=\"jellyfin-tui\", DeviceId=\"{}\", Version=\"{}\"",
+            "MediaBrowser Client=\"jellyfin-tui\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\"",
+            device_name(),
             device_id,
             env!("CARGO_PKG_VERSION")
         );
@@ -214,7 +234,7 @@ impl Client {
                 "AppName": "jellyfin-tui",
                 "AppVersion": env!("CARGO_PKG_VERSION"),
                 "DeviceId": device_id,
-                "DeviceName": "jellyfin-tui",
+                "DeviceName": device_name(),
             }))
             .send()
             .await
@@ -270,6 +290,8 @@ impl Client {
             ),
             device_id,
             ws_tx,
+            ws_close: Notify::new(),
+            ws_closed: Notify::new(),
         })
     }
 
@@ -358,35 +380,18 @@ impl Client {
             "Authorization".into(),
             format!(
                 "MediaBrowser Client=\"{}\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\", Token=\"{}\"",
-                "jellyfin-tui", "jellyfin-tui", device_id, env!("CARGO_PKG_VERSION"), access_token
+                "jellyfin-tui", device_name(), device_id, env!("CARGO_PKG_VERSION"), access_token
             )
         )
     }
 
-    /// Websocket controls
-    ///
-    // pub async fn debug_current_session(&self) {
-    //     let url = format!("{}/Sessions", self.base_url);
-
-    //     match self
-    //         .http_client
-    //         .get(&url)
-    //         .header(self.authorization_header.0.as_str(), self.authorization_header.1.as_str())
-    //         .send()
-    //         .await
-    //     {
-    //         Ok(resp) => match resp.text().await {
-    //             Ok(body) => log::info!("sessions = {}", body),
-    //             Err(e) => log::error!("read failed: {}", e),
-    //         },
-    //         Err(e) => log::error!("session fetch failed: {}", e),
-    //     }
-    // }
+    // Websocket controls
 
     pub async fn run_remote_socket(&self) {
         loop {
             match self.connect_and_run_once().await {
-                Ok(_) => {
+                Ok(true) => break,
+                Ok(false) => {
                     log::warn!("WS closed normally, reconnecting...");
                 }
                 Err(e) => {
@@ -394,11 +399,20 @@ impl Client {
                 }
             }
 
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = self.ws_close.notified() => break,
+            }
         }
+        self.ws_closed.notify_one();
     }
 
-    pub async fn connect_and_run_once(&self) -> Result<(), String> {
+    pub async fn close_socket(&self) {
+        self.ws_close.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.ws_closed.notified()).await;
+    }
+
+    pub async fn connect_and_run_once(&self) -> Result<bool, String> {
         let scheme = if self.base_url.starts_with("https://") { "wss" } else { "ws" };
 
         let host = self.base_url.trim_start_matches("https://").trim_start_matches("http://");
@@ -420,7 +434,6 @@ impl Client {
         log::info!("remote websocket connected");
 
         self.advertise_capabilities().await;
-        // self.debug_current_session().await;
 
         let (mut ws_write, mut ws_read) = ws.split();
 
@@ -429,6 +442,20 @@ impl Client {
 
         loop {
             tokio::select! {
+                _ = self.ws_close.notified() => {
+                    let frame = CloseFrame { code: CloseCode::Normal, reason: "".into() };
+                    let _ = ws_write.send(Message::Close(Some(frame))).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                        while let Some(Ok(msg)) = ws_read.next().await {
+                            if msg.is_close() {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
+                    return Ok(true);
+                }
+
                 _ = keepalive.tick() => {
                     if let Err(e) =
                         ws_write.send(Message::Text(r#"{"MessageType":"KeepAlive"}"#.into())).await
@@ -467,7 +494,7 @@ impl Client {
 
                         Ok(Message::Close(frame)) => {
                             log::warn!("WS closed: {:?}", frame);
-                            return Ok(());
+                            return Ok(false);
                         }
 
                         Ok(_) => {}
@@ -481,7 +508,7 @@ impl Client {
         }
 
         log::warn!("remote websocket disconnected");
-        Ok(())
+        Ok(false)
     }
 
     pub async fn advertise_capabilities(&self) {
@@ -567,7 +594,7 @@ impl Client {
                 ("SortOrder", "Ascending"),
                 ("Recursive", "true"),
                 ("ImageTypeLimit", "1"),
-                ("Fields", "DateCreated"),
+                ("Fields", "DateCreated,ItemCounts"),
                 ("StartIndex", "0"),
             ]);
 
@@ -617,7 +644,7 @@ impl Client {
         let mut total_expected: Option<usize> = None;
         let mut complete = true;
 
-        while total_expected.map_or(true, |t| start_index < t) {
+        while total_expected.is_none_or(|t| start_index < t) {
             let mut success = false;
 
             for &limit in LIMITS {
@@ -789,7 +816,7 @@ impl Client {
         let mut start_index = 0;
         let mut total_expected: Option<usize> = None;
 
-        while total_expected.map_or(true, |t| start_index < t) {
+        while total_expected.is_none_or(|t| start_index < t) {
             let mut success = false;
 
             for &limit in LIMITS {
@@ -1327,6 +1354,51 @@ impl Client {
         Ok(Discography { items: all_items, total_record_count: total as u64 })
     }
 
+    pub async fn playlist_track_ids(
+        &self,
+        playlist_id: &str,
+    ) -> Result<Option<Vec<String>>, reqwest::Error> {
+        #[derive(Deserialize)]
+        struct IdItem {
+            #[serde(rename = "Id")]
+            id: String,
+        }
+        #[derive(Deserialize)]
+        struct IdPage {
+            #[serde(rename = "Items", default)]
+            items: Vec<IdItem>,
+            #[serde(rename = "TotalRecordCount", default)]
+            total_record_count: usize,
+        }
+
+        let url = format!("{}/Playlists/{}/Items", self.base_url, playlist_id);
+        let mut ids = Vec::new();
+        loop {
+            let req = self
+                .http_client
+                .get(&url)
+                .header(self.authorization_header.0.as_str(), self.authorization_header.1.as_str())
+                .query(&[
+                    ("IncludeItemTypes", "Audio"),
+                    ("EnableTotalRecordCount", "true"),
+                    ("EnableImages", "false"),
+                    ("EnableUserData", "false"),
+                    ("SortOrder", "Ascending"),
+                    ("SortBy", "IndexNumber"),
+                    ("StartIndex", &ids.len().to_string()),
+                    ("UserId", &self.user_id),
+                ]);
+            let page: IdPage = self.get_json_with_retry(req).await?;
+            if page.items.is_empty() {
+                return Ok((ids.len() >= page.total_record_count).then_some(ids));
+            }
+            ids.extend(page.items.into_iter().map(|i| i.id));
+            if ids.len() >= page.total_record_count {
+                return Ok(Some(ids));
+            }
+        }
+    }
+
     /// Creates a new playlist on the server
     ///
     /// We can pass Ids[] to add songs to the playlist as well! Todo
@@ -1501,7 +1573,7 @@ impl Client {
     ///
     pub async fn playing(&self, pr: &ProgressReport) -> Result<(), reqwest::Error> {
         let url = format!("{}/Sessions/Playing", self.base_url);
-        let _response = self
+        let _ = self
             .http_client
             .post(url)
             .header(self.authorization_header.0.as_str(), self.authorization_header.1.as_str())
@@ -1533,7 +1605,6 @@ impl Client {
         let _ = self
             .http_client
             .post(url)
-            .timeout(Duration::from_millis(300))
             .header(self.authorization_header.0.as_str(), self.authorization_header.1.as_str())
             .header("Content-Type", "application/json")
             .json(&body)
@@ -1547,9 +1618,7 @@ impl Client {
     ///
     pub async fn report_progress(&self, pr: &ProgressReport) -> Result<(), reqwest::Error> {
         let url = format!("{}/Sessions/Playing/Progress", self.base_url);
-        // new http client, this is a pure function so we can create a new one
-        // let client = reqwest::Client::new();
-        let _response = self
+        let _ = self
             .http_client
             .post(url)
             .header(self.authorization_header.0.as_str(), self.authorization_header.1.as_str())
@@ -1672,8 +1741,6 @@ fn parse_remote_command(text: &str) -> Option<RemoteCommand> {
 
             let start_index = data["StartIndex"].as_u64().unwrap_or(0) as usize;
 
-            // let play_command = data["PlayCommand"].as_str().unwrap_or("PlayNow").to_string();
-
             Some(RemoteCommand::PlayItems { ids, start_index })
         }
 
@@ -1712,6 +1779,20 @@ fn parse_remote_command(text: &str) -> Option<RemoteCommand> {
 
         _ => None,
     }
+}
+
+pub(crate) fn sanitize_device_name(name: &str) -> String {
+    let name: String =
+        name.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).collect();
+    if name.is_empty() {
+        "jellyfin-tui".to_string()
+    } else {
+        name
+    }
+}
+
+pub(crate) fn device_name() -> String {
+    sanitize_device_name(&gethostname::gethostname().to_string_lossy())
 }
 
 fn random_string() -> String {
@@ -1754,6 +1835,9 @@ pub struct Artist {
     media_type: String,
     #[serde(rename = "DateCreated", default)]
     pub date_created: String,
+    /// From `Fields=ItemCounts`. Jellyfin omits it for the odd artist, so 0 means unknown.
+    #[serde(rename = "AlbumCount", default)]
+    pub album_count: u64,
 }
 
 impl Searchable for Artist {
@@ -1821,10 +1905,6 @@ pub struct DiscographySong {
     pub album_artists: Vec<Artist>,
     #[serde(rename = "AlbumId", default)]
     pub album_id: String,
-    // #[serde(rename = "AlbumPrimaryImageTag")]
-    // album_primary_image_tag: String,
-    // #[serde(rename = "ArtistItems", default)]
-    // pub artist_items: Vec<Artist>,
     #[serde(rename = "Artists", default)]
     pub artists: Vec<String>,
     #[serde(rename = "BackdropImageTags", default)]
@@ -1833,8 +1913,6 @@ pub struct DiscographySong {
     pub channel_id: Option<String>,
     #[serde(rename = "DateCreated", default)]
     pub date_created: String,
-    // #[serde(rename = "GenreItems")]
-    // genre_items: Vec<Genre>,
     #[serde(rename = "Genres", default)]
     pub genres: Vec<String>,
     #[serde(rename = "HasLyrics", default)]
@@ -1843,16 +1921,10 @@ pub struct DiscographySong {
     pub id: String,
     #[serde(rename = "PlaylistItemId", default)]
     pub playlist_item_id: String,
-    // #[serde(rename = "ImageBlurHashes")]
-    // image_blur_hashes: ImageBlurHashes,
-    // #[serde(rename = "ImageTags")]
-    // image_tags: ImageTags,
     #[serde(rename = "IndexNumber", default = "index_default")]
     pub index_number: u64,
     #[serde(rename = "IsFolder", default)]
     pub is_folder: bool,
-    // #[serde(rename = "LocationType")]
-    // location_type: String,
     #[serde(rename = "MediaSources", default)]
     pub media_sources: Vec<MediaSource>,
     #[serde(rename = "MediaType", default)]
@@ -1861,10 +1933,6 @@ pub struct DiscographySong {
     pub name: String,
     #[serde(rename = "NormalizationGain", default)]
     pub normalization_gain: f64,
-    // #[serde(rename = "ParentBackdropImageTags")]
-    // parent_backdrop_image_tags: Vec<String>,
-    // #[serde(rename = "ParentBackdropItemId")]
-    // parent_backdrop_item_id: String,
     #[serde(rename = "ParentId", default)]
     pub parent_id: String,
     #[serde(rename = "ParentIndexNumber", default = "index_default")]
@@ -1877,8 +1945,6 @@ pub struct DiscographySong {
     pub run_time_ticks: u64,
     #[serde(rename = "ServerId", default)]
     pub server_id: String,
-    // #[serde(rename = "Type")]
-    // type_: String,
     #[serde(rename = "UserData", default)]
     pub user_data: DiscographySongUserData,
     #[serde(
@@ -1893,6 +1959,12 @@ pub struct DiscographySong {
     pub download_status: DownloadStatus,
     #[serde(default)]
     pub disliked: bool,
+    /// Index in the playlist pane; tells duplicates apart.
+    #[serde(skip)]
+    pub playlist_position: i64,
+    /// Album header only: the current artist isn't an album artist here.
+    #[serde(skip)]
+    pub appears_on: bool,
 }
 
 impl Searchable for DiscographySong {
@@ -1908,7 +1980,7 @@ fn index_default() -> u64 {
     1
 }
 
-fn de_musicbrainz_album_id<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn de_musicbrainz_album_id<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<String>, D::Error> {
     let value: serde_json::Value = serde::Deserialize::deserialize(d).unwrap_or_default();
@@ -1920,7 +1992,7 @@ fn de_musicbrainz_album_id<'de, D: serde::Deserializer<'de>>(
     Ok(id.filter(|s| !s.is_empty()).map(|s| s.to_string()))
 }
 
-fn ser_musicbrainz_album_id<S: serde::Serializer>(
+pub(crate) fn ser_musicbrainz_album_id<S: serde::Serializer>(
     id: &Option<String>,
     s: S,
 ) -> Result<S::Ok, S::Error> {
@@ -1930,65 +2002,6 @@ fn ser_musicbrainz_album_id<S: serde::Serializer>(
         map.serialize_entry("MusicBrainzAlbum", id)?;
     }
     map.end()
-}
-
-impl<'r> FromRow<'r, sqlx::sqlite::SqliteRow> for DiscographySong {
-    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
-        Ok(Self {
-            id: row.get("id"),
-            album: row.get("album"),
-            album_artist: row.get("album_artist"),
-            album_id: row.get("album_id"),
-            date_created: row.get("date_created"),
-            media_type: row.get("media_type"),
-            name: row.get("name"),
-            parent_id: row.get("parent_id"),
-            premiere_date: row.get("premiere_date"),
-            server_id: row.get("server_id"),
-
-            // Deserialize JSON fields, using `unwrap_or_default()` to avoid panics
-            album_artists: serde_json::from_str(row.get::<&str, _>("album_artists"))
-                .unwrap_or_default(),
-            artists: serde_json::from_str(row.get::<&str, _>("artists")).unwrap_or_default(),
-            backdrop_image_tags: serde_json::from_str(row.get::<&str, _>("backdrop_image_tags"))
-                .unwrap_or_default(),
-            genres: serde_json::from_str(row.get::<&str, _>("genres")).unwrap_or_default(),
-            media_sources: serde_json::from_str(row.get::<&str, _>("media_sources"))
-                .unwrap_or_default(),
-
-            // Handle JSON user_data with a default fallback
-            user_data: serde_json::from_str(row.get::<&str, _>("user_data")).unwrap_or_else(|_| {
-                DiscographySongUserData {
-                    playback_position_ticks: 0,
-                    play_count: 0,
-                    is_favorite: false,
-                    played: false,
-                    key: "".to_string(),
-                }
-            }),
-
-            // Handle `Option<String>` safely
-            channel_id: row.try_get("channel_id").ok(),
-
-            // Convert integer values to booleans
-            has_lyrics: row.get::<i32, _>("has_lyrics") != 0,
-            is_folder: row.get::<i32, _>("is_folder") != 0,
-
-            // Numeric fields
-            index_number: row.get("index_number"),
-            parent_index_number: row.get("parent_index_number"),
-            normalization_gain: row.get("normalization_gain"),
-            production_year: row.get("production_year"),
-            run_time_ticks: row.get("run_time_ticks"),
-            playlist_item_id: row.get("playlist_item_id"),
-
-            // Deserialize JSON for download_status
-            download_status: serde_json::from_str(row.get::<&str, _>("download_status"))
-                .unwrap_or(DownloadStatus::NotDownloaded),
-            disliked: row.get::<i32, _>("disliked") != 0,
-            musicbrainz_album_id: None,
-        })
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -2058,7 +2071,7 @@ pub struct Lyrics {
     #[serde(rename = "Lyrics", default)]
     lyrics: Vec<Lyric>,
 }
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lyric {
     #[serde(rename = "Text", default)]
     pub text: String,
@@ -2081,24 +2094,10 @@ pub struct ProgressReport {
     pub playback_order: String, //  Enum: "Default" "Shuffle"
     #[serde(rename = "RepeatMode")] //  Enum: "RepeatNone" "RepeatAll" "RepeatOne"
     pub repeat_mode: String,
-    // #[serde(rename = "ShuffleMode")]
-    // shuffle_mode: String,
-    // #[serde(rename = "MaxStreamingBitrate")]
-    // max_streaming_bitrate: u64,
     #[serde(rename = "PositionTicks")]
     pub position_ticks: u64,
     #[serde(rename = "PlaybackStartTimeTicks")]
     pub playback_start_time_ticks: u64,
-    // #[serde(rename = "PlaybackRate")]
-    // playback_rate: u64,
-    // #[serde(rename = "SecondarySubtitleStreamIndex")]
-    // secondary_subtitle_stream_index: i64,
-    // #[serde(rename = "PlayMethod")]
-    // play_method: String,
-    // #[serde(rename = "PlaySessionId")]
-    // pub play_session_id: String,
-    // #[serde(rename = "PlaylistItemId")]
-    // pub playlist_item_id: String,
     #[serde(rename = "MediaSourceId")]
     pub media_source_id: String,
     #[serde(rename = "CanSeek")]
@@ -2144,8 +2143,6 @@ pub struct Album {
     pub id: String,
     #[serde(rename = "AlbumArtists", default)]
     pub album_artists: Vec<Artist>,
-    // #[serde(rename = "ArtistItems", default)]
-    // pub artist_items: Vec<Artist>,
     #[serde(rename = "UserData", default)]
     pub user_data: UserData,
     #[serde(rename = "DateCreated", default)]
@@ -2175,10 +2172,6 @@ impl Searchable for Album {
 pub struct Playlists {
     #[serde(rename = "Items")]
     pub items: Vec<Playlist>,
-    // #[serde(rename = "TotalRecordCount")]
-    // pub total_record_count: u64,
-    // #[serde(rename = "StartIndex")]
-    // pub start_index: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -2224,22 +2217,12 @@ impl Searchable for Playlist {
 pub struct ScheduledTask {
     #[serde(rename = "Name")]
     pub name: String,
-    // #[serde(rename = "State")]
-    // pub state: String,
     #[serde(rename = "Id")]
     pub id: String,
-    // #[serde(rename = "LastExecutionResult")]
-    // pub last_execution_result: LastExecutionResult,
-    // #[serde(rename = "Triggers")]
-    // pub triggers: Vec<Trigger>,
     #[serde(rename = "Description")]
     pub description: String,
     #[serde(rename = "Category")]
     pub category: String,
-    // #[serde(rename = "IsHidden")]
-    // pub is_hidden: bool,
-    // #[serde(rename = "Key")]
-    // pub key: String,
 }
 
 #[derive(Deserialize)]
@@ -2248,7 +2231,6 @@ struct QuickConnectState {
     authenticated: bool,
     secret: String,
     code: String,
-    // user_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2264,41 +2246,4 @@ struct QuickConnectAuth {
 struct UserDto {
     id: String,
     name: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Serialize, Deserialize)]
-    struct Mbid {
-        #[serde(
-            rename = "ProviderIds",
-            default,
-            deserialize_with = "de_musicbrainz_album_id",
-            serialize_with = "ser_musicbrainz_album_id"
-        )]
-        id: Option<String>,
-    }
-
-    fn parse(json: &str) -> Option<String> {
-        serde_json::from_str::<Mbid>(json).unwrap().id
-    }
-
-    #[test]
-    fn musicbrainz_album_id_round_trips() {
-        let original = Mbid { id: Some("7a85cc75".into()) };
-        let json = serde_json::to_string(&original).unwrap();
-        assert_eq!(json, r#"{"ProviderIds":{"MusicBrainzAlbum":"7a85cc75"}}"#);
-        assert_eq!(parse(&json).as_deref(), Some("7a85cc75"));
-        assert_eq!(parse(&serde_json::to_string(&Mbid { id: None }).unwrap()), None);
-    }
-
-    #[test]
-    fn musicbrainz_album_id_reads_legacy_rows() {
-        assert_eq!(parse(r#"{"ProviderIds":"7a85cc75"}"#).as_deref(), Some("7a85cc75"));
-        assert_eq!(parse(r#"{"ProviderIds":null}"#), None);
-        assert_eq!(parse(r#"{"ProviderIds":{"MusicBrainzAlbum":""}}"#), None);
-        assert_eq!(parse(r#"{}"#), None);
-    }
 }

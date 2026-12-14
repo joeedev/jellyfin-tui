@@ -30,12 +30,9 @@
           stdenv,
           rustPlatform,
           pkg-config,
-          makeWrapper,
           openssl,
           mpv,
           sqlite,
-          cava,
-          pulseaudio,
           writableTmpDirAsHomeHook,
         }:
         rustPlatform.buildRustPackage {
@@ -56,17 +53,12 @@
             lockFile = ./Cargo.lock;
           };
 
-          nativeBuildInputs = [
-            pkg-config
-            makeWrapper
-          ];
+          nativeBuildInputs = [ pkg-config ];
 
           buildInputs = [
             openssl
             mpv
             sqlite
-            cava
-            pulseaudio
           ];
 
           nativeInstallCheckInputs = [ writableTmpDirAsHomeHook ];
@@ -81,11 +73,6 @@
           postInstall = lib.optionalString stdenv.hostPlatform.isLinux ''
             install -Dm644 src/extra/jellyfin-tui.desktop $out/share/applications/jellyfin-tui.desktop
           '';
-
-          postFixup = ''
-            wrapProgram $out/bin/jellyfin-tui \
-              --prefix PATH : ${lib.makeBinPath [ cava pulseaudio ]}
-          '';
         };
 
       inherit (nixpkgs) lib;
@@ -97,12 +84,7 @@
           let
             pkgs = import nixpkgs {
               inherit system;
-              overlays = [
-                (import rust-overlay)
-                (final: prev: {
-                  iniparser = prev.iniparser.overrideAttrs (_: { doCheck = false; });
-                })
-              ];
+              overlays = [ (import rust-overlay) ];
             };
             toolchain = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
               extensions = [ "rust-src" ];
@@ -151,8 +133,6 @@
               openssl
               mpv
               sqlite
-              cava
-              pulseaudio
               pkg-config
             ];
             env = {

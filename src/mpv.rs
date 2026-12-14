@@ -83,6 +83,8 @@ fn t_mpv_runtime(
 
         let idle_active = mpv.get_property("idle-active").unwrap_or(false);
 
+        let cached_to = mpv.get_property("demuxer-cache-time").unwrap_or(0.0);
+
         let paused_for_cache = mpv.get_property("paused-for-cache").unwrap_or(false);
         let seeking = mpv.get_property("seeking").unwrap_or(false);
         let seek_active = pending_resume.is_some();
@@ -94,6 +96,8 @@ fn t_mpv_runtime(
             || volume != last.volume
             || seek_active != last.seek_active
             || buffering != last.buffering
+            // a stall freezes the position, and the buffer is what moves
+            || (cached_to - last.cached_to).abs() >= 0.95
         {
             last = MpvPlaybackState {
                 position,
@@ -107,6 +111,7 @@ fn t_mpv_runtime(
                 buffering,
                 seek_active,
                 idle_active,
+                cached_to,
             };
 
             if last_send_time.elapsed() >= POLL_INTERVAL {
@@ -195,7 +200,6 @@ fn handle_command(mpv: &Mpv, cmd: MpvCommand, pending_resume: &mut Option<Pendin
                 expected_url: url,
                 target,
                 started_at: Instant::now(),
-                last_attempt: Instant::now(),
                 user_requested_play: false,
             });
             let _ = reply.send(true);
@@ -228,24 +232,20 @@ fn handle_command(mpv: &Mpv, cmd: MpvCommand, pending_resume: &mut Option<Pendin
             let _ = reply.send(res.is_ok());
         }
         MpvCommand::SetRepeat { repeat, reply } => {
-            let mut ok = true;
-            match repeat {
-                Repeat::None => {
-                    ok = ok && mpv.set_property("loop-file", "no").is_ok();
-                    ok = ok && mpv.set_property("loop-playlist", "no").is_ok();
+            let ok = match repeat {
+                Repeat::None | Repeat::Radio => {
+                    mpv.set_property("loop-file", "no").is_ok()
+                        && mpv.set_property("loop-playlist", "no").is_ok()
                 }
                 Repeat::All => {
-                    ok = ok && mpv.set_property("loop-playlist", "inf").is_ok();
+                    mpv.set_property("loop-file", "no").is_ok()
+                        && mpv.set_property("loop-playlist", "inf").is_ok()
                 }
                 Repeat::One => {
-                    ok = ok && mpv.set_property("loop-playlist", "no").is_ok();
-                    ok = ok && mpv.set_property("loop-file", "inf").is_ok()
+                    mpv.set_property("loop-playlist", "no").is_ok()
+                        && mpv.set_property("loop-file", "inf").is_ok()
                 }
-                Repeat::Radio => {
-                    ok = ok && mpv.set_property("loop-file", "no").is_ok();
-                    ok = ok && mpv.set_property("loop-playlist", "no").is_ok();
-                }
-            }
+            };
             let _ = reply.send(ok);
         }
         MpvCommand::LoadFiles { urls, flag, index, reply } => {
@@ -278,11 +278,7 @@ fn handle_command(mpv: &Mpv, cmd: MpvCommand, pending_resume: &mut Option<Pendin
 }
 
 impl MpvHandle {
-    pub fn new(
-        config: &serde_yaml::Value,
-        sender: Sender<MpvPlaybackState>,
-        audio_device: Option<&str>,
-    ) -> MpvHandle {
+    pub fn new(config: &serde_yaml::Value, sender: Sender<MpvPlaybackState>) -> MpvHandle {
         let mpv_cfg = config.get("mpv");
 
         let scripts: Vec<String> = mpv_cfg
@@ -337,15 +333,6 @@ impl MpvHandle {
         mpv.set_property("vo", "null").unwrap();
         mpv.set_property("volume", 100).unwrap();
         mpv.set_property("prefetch-playlist", "yes").unwrap(); // gapless playback
-
-        // Route audio to the virtual sink for the visualizer
-        if let Some(dev) = audio_device {
-            if let Err(e) = mpv.set_property("audio-device", dev) {
-                log::warn!("Failed to set audio-device to {dev}: {e}");
-            } else {
-                log::info!("mpv audio-device set to {dev}");
-            }
-        }
 
         // no console output (it shifts the tui around)
         let _ = mpv.set_property("quiet", "yes").log_dbg("mpv set quiet");
@@ -492,21 +479,12 @@ impl MpvHandle {
     }
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-// #[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy)]
 pub enum LoadFileFlag {
     Replace,
     Append,
-    AppendPlay,
     InsertNext,
-    InsertNextPlay,
     InsertAt,
-    InsertAtPlay,
-}
-impl Default for LoadFileFlag {
-    fn default() -> Self {
-        LoadFileFlag::Replace
-    }
 }
 
 impl LoadFileFlag {
@@ -514,11 +492,8 @@ impl LoadFileFlag {
         match self {
             LoadFileFlag::Replace => "replace",
             LoadFileFlag::Append => "append",
-            LoadFileFlag::AppendPlay => "append-play",
             LoadFileFlag::InsertNext => "insert-next",
-            LoadFileFlag::InsertNextPlay => "insert-next-play",
             LoadFileFlag::InsertAt => "insert-at",
-            LoadFileFlag::InsertAtPlay => "insert-at-play",
         }
     }
 }
@@ -535,7 +510,6 @@ struct PendingResume {
     expected_url: String,
     target: f64,
     started_at: Instant,
-    last_attempt: Instant,
     user_requested_play: bool,
 }
 
@@ -563,7 +537,6 @@ impl PendingResume {
             let _ = mpv
                 .command("seek", &[&self.target.to_string(), "absolute"])
                 .log_dbg("mpv resume seek");
-            self.last_attempt = Instant::now();
         }
 
         ResumeResult::Pending

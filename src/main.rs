@@ -2,9 +2,11 @@
 mod album_groups;
 mod client;
 mod config;
+mod cover_art;
 mod database;
 mod discography;
 mod discord;
+mod downloads;
 mod help;
 mod helpers;
 mod keyboard;
@@ -15,12 +17,11 @@ mod player;
 mod playlists;
 mod popup;
 mod queue;
-mod rgb;
 mod search;
 mod select;
-mod sort;
 #[cfg(test)]
 mod tests;
+mod text;
 mod themes;
 mod tui;
 mod ui;
@@ -66,6 +67,10 @@ async fn main() {
             print_help();
             return;
         }
+    }
+
+    if args.contains(&String::from("--reset")) {
+        config::reset_to_defaults();
     }
 
     // before the lock file, which lives in the data directory this creates
@@ -185,7 +190,6 @@ async fn main() {
             log::error!("Draw error: {}", e);
         }
     }
-    app.rgb.shutdown();
     if panicked.load(Ordering::SeqCst) {
         return;
     }
@@ -237,22 +241,8 @@ fn print_help() {
     println!("  --no-splash\t\tDo not show jellyfish splash screen");
     println!("  --select-server\tForce server selection on startup");
     println!("  --offline\t\tStart in offline mode");
+    println!("  --reset\t\tDelete the config and saved login (asks first), then run setup again");
 
     println!("\nControls:");
     println!("  For a list of controls, press '?' in the application.");
 }
-
-// fn seekable_ranges(demuxer_cache_state: &MpvNode) -> Option<Vec<(f64, f64)>> {
-//     let mut res = Vec::new();
-//     let props: HashMap<&str, MpvNode> = demuxer_cache_state.to_map()?.collect();
-//     let ranges = props.get("seekable-ranges")?.to_array()?;
-
-//     for node in ranges {
-//         let range: HashMap<&str, MpvNode> = node.to_map()?.collect();
-//         let start = range.get("start")?.to_f64()?;
-//         let end = range.get("end")?.to_f64()?;
-//         res.push((start, end));
-//     }
-
-//     Some(res)
-// }
