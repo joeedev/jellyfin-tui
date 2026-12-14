@@ -45,6 +45,7 @@ pub enum RemoteCommand {
     PlayItems {
         ids: Vec<String>,
         start_index: usize,
+        play_next: bool,
     },
     /// Ids of the added, updated and removed items.
     LibraryChanged {
@@ -380,7 +381,8 @@ impl Client {
             "Authorization".into(),
             format!(
                 "MediaBrowser Client=\"{}\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\", Token=\"{}\"",
-                "jellyfin-tui", device_name(), device_id, env!("CARGO_PKG_VERSION"), access_token
+                "jellyfin-tui", device_name(), device_id,
+                concat!(env!("CARGO_PKG_VERSION"), "+playnext"), access_token
             )
         )
     }
@@ -1741,7 +1743,12 @@ fn parse_remote_command(text: &str) -> Option<RemoteCommand> {
 
             let start_index = data["StartIndex"].as_u64().unwrap_or(0) as usize;
 
-            Some(RemoteCommand::PlayItems { ids, start_index })
+            let play_next = match data["PlayCommand"].as_str().unwrap_or("PlayNow") {
+                "PlayNow" => false,
+                "PlayNext" => true,
+                _ => return None,
+            };
+            Some(RemoteCommand::PlayItems { ids, start_index, play_next })
         }
 
         "Playstate" => {

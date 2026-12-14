@@ -50,7 +50,7 @@ impl App {
                     }
                 }
 
-                RemoteCommand::PlayItems { ids, start_index, .. } => {
+                RemoteCommand::PlayItems { ids, start_index, play_next } => {
                     let cached = get_tracks_by_ids(&self.db.pool, &ids).await.unwrap_or_default();
 
                     let cached_ids: std::collections::HashSet<_> =
@@ -83,10 +83,20 @@ impl App {
                         missing_ids.len()
                     );
 
-                    let mut by_id: std::collections::HashMap<_, _> =
+                    let by_id: std::collections::HashMap<_, _> =
                         all.into_iter().map(|t| (t.id.clone(), t)).collect();
 
-                    let tracks: Vec<_> = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+                    let tracks: Vec<_> = ids.iter().filter_map(|id| by_id.get(id).cloned()).collect();
+                    if tracks.is_empty() {
+                        continue;
+                    }
+                    if play_next && !self.state.queue.is_empty() {
+                        // Each InsertNext inserts immediately after the current song.
+                        for i in (0..tracks.len()).rev() {
+                            self.push_next_to_temporary_queue(&tracks, i).await;
+                        }
+                        continue;
+                    }
 
                     self.initiate_main_queue(&tracks, 0).await;
 
