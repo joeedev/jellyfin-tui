@@ -430,6 +430,7 @@ pub struct App {
     // when position last changed; we interpolate from here for sub-second lyric timing
     pub position_updated_at: Instant,
     pub recent_input_activity: Instant,
+    pub mouse: crate::mouse::MouseState,
     last_state_saved: Instant,
     scrobble_this: (String, u64), // an id of the previous song we want to scrobble when it ends, and the position in jellyfin ticks
     should_scrobble: bool,        // flag to track if we should scrobble the current song
@@ -698,6 +699,7 @@ impl App {
             last_meta_update: Instant::now(),
             position_updated_at: Instant::now(),
             recent_input_activity: Instant::now(),
+            mouse: Default::default(),
             last_state_saved: Instant::now(),
 
             scrobble_this: (String::from(""), 0),
@@ -715,20 +717,28 @@ impl App {
             pending_reveal: None,
         };
 
-        let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-        // iTerm2 3.7 answers the kitty graphics query, which ratatui-image then prefers, but it
-        // doesn't draw kitty's unicode placeholders, so covers stay blank. Its own protocol works.
-        if Self::is_iterm2() && picker.protocol_type() != ProtocolType::Halfblocks {
-            // iTerm2 reports its cell size in points but draws an image's `px` size in device
-            // pixels, so on Retina the cover filled a quarter of its box. The kernel's window
-            // size is in device pixels.
-            if let Some(cell) = Self::window_cell_size() {
-                #[allow(deprecated)]
-                let sized = Picker::from_fontsize(cell.into());
-                picker = sized;
+        // A detached session has no terminal to answer the startup query.
+        let protocol = match config.get("art_protocol").and_then(|v| v.as_str()) {
+            Some("kitty") => Some(ProtocolType::Kitty),
+            Some("sixel") => Some(ProtocolType::Sixel),
+            Some("iterm2") => Some(ProtocolType::Iterm2),
+            Some("halfblocks") => Some(ProtocolType::Halfblocks),
+            _ => None,
+        };
+        let picker = if let Some(protocol) = protocol {
+            let mut picker = Self::window_picker().unwrap_or_else(Picker::halfblocks);
+            picker.set_protocol_type(protocol);
+            picker
+        } else {
+            let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+            // iTerm2 3.7 answers the kitty query but doesn't draw its unicode placeholders.
+            // Use the kernel's device pixels instead of iTerm2's points on Retina.
+            if Self::is_iterm2() && picker.protocol_type() != ProtocolType::Halfblocks {
+                picker = Self::window_picker().unwrap_or(picker);
+                picker.set_protocol_type(ProtocolType::Iterm2);
             }
-            picker.set_protocol_type(ProtocolType::Iterm2);
-        }
+            picker
+        };
         app.terminal_picker = Some(picker);
         app.probed_cell_size = Self::window_cell_size();
         app.apply_config(config);
@@ -1032,6 +1042,7 @@ impl App {
             config.get("album_column_threshold").and_then(|v| v.as_u64()).unwrap_or(140) as u16;
         self.artist_album_count =
             config.get("artist_album_count").and_then(|v| v.as_bool()).unwrap_or(true);
+        self.set_mouse(config.get("mouse").and_then(|v| v.as_bool()).unwrap_or(false));
 
         self.layout_mode = config
             .get("layout")
@@ -2121,6 +2132,7 @@ impl App {
 
     /// This is the main render function for rataui. It's called every frame.
     pub fn render_frame(&mut self, frame: &mut Frame) {
+        self.mouse.clear();
         if let Some(background) = self.theme.resolve_opt(&self.theme.background) {
             let background_block = Block::default().style(Style::default().bg(background));
             frame.render_widget(background_block, frame.area());
@@ -2187,6 +2199,15 @@ impl App {
         let album_tab = if is_vertical { view.short_name() } else { view.name() };
         labels[1] = labels[1].replacen(if is_vertical { "Alb" } else { "Albums" }, album_tab, 1);
 
+        let divider = Span::raw(&self.symbols.dot).width() as u16;
+        let mut x = tabs_layout[0].x;
+        for (i, label) in labels.iter().enumerate() {
+            let width = Span::raw(label).width() as u16 + 2;
+            let area = Rect { x, width, ..tabs_layout[0] }.intersection(tabs_layout[0]);
+            self.hit(area, crate::mouse::Target::Tab(i as u8 + 1));
+            x = x.saturating_add(width + divider);
+        }
+
         Tabs::new(labels)
             .style(Style::default().fg(self.theme.resolve(&self.theme.tab_inactive_foreground)))
             .highlight_style(
@@ -2198,6 +2219,7 @@ impl App {
             .render(tabs_layout[0], buf);
 
         self.render_status_bar(tabs_layout[1], tabs_layout[2], buf, false);
+        self.hit(tabs_layout[2], crate::mouse::Target::Volume);
     }
 
     pub(crate) fn render_status_bar(
